@@ -1,37 +1,20 @@
 package com.yansheng.watchaistudio.ui.screens
 
-import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.wear.compose.foundation.lazy.TransformingLazyColumn
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.foundation.lazy.rememberTransformingLazyColumnState
-import androidx.wear.compose.material3.Button
-import androidx.wear.compose.material3.ButtonDefaults
-import androidx.wear.compose.material3.Card
-import androidx.wear.compose.material3.CardDefaults
 import androidx.wear.compose.material3.FilledTonalButton
 import androidx.wear.compose.material3.Icon
 import androidx.wear.compose.material3.ListHeader
@@ -70,7 +53,6 @@ fun SettingsScreen(
     val runtime by viewModel.runtime.collectAsState()
     val listState = rememberTransformingLazyColumnState()
     val transformationSpec = rememberTransformationSpec()
-    var showApiKey by remember { mutableStateOf(false) }
 
     ScreenScaffold(
         scrollState = listState,
@@ -187,124 +169,6 @@ fun SettingsScreen(
                 )
             }
 
-            // API 密钥
-            item {
-                ListSubHeader(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .transformedHeight(this, transformationSpec),
-                    transformation = SurfaceTransformation(transformationSpec)
-                ) {
-                    Text("API 密钥", color = MaterialTheme.colorScheme.primary)
-                }
-            }
-
-            item {
-                val hasKey = settings.apiKey.isNotBlank()
-                Card(
-                    onClick = {
-                        if (hasKey) {
-                            showApiKey = !showApiKey
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .transformedHeight(this, transformationSpec),
-                    transformation = SurfaceTransformation(transformationSpec),
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (hasKey) {
-                            MaterialTheme.colorScheme.surfaceContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerLow
-                        }
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "当前密钥",
-                                style = MaterialTheme.typography.bodyExtraSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1
-                            )
-                            if (hasKey) {
-                                Icon(
-                                    imageVector = if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                    contentDescription = if (showApiKey) "隐藏密钥" else "显示密钥",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                        Text(
-                            text = when {
-                                !hasKey -> "未启用"
-                                showApiKey -> settings.apiKey
-                                else -> maskApiKey(settings.apiKey)
-                            },
-                            modifier = if (hasKey && showApiKey) {
-                                Modifier
-                                    .fillMaxWidth()
-                                    .basicMarquee(iterations = Int.MAX_VALUE)
-                            } else {
-                                Modifier.fillMaxWidth()
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            fontFamily = if (hasKey) FontFamily.Monospace else FontFamily.Default,
-                            color = if (hasKey) {
-                                MaterialTheme.colorScheme.onSurface
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-
-            item {
-                FilledTonalButton(
-                    onClick = {
-                        viewModel.generateRandomApiKey()
-                        showApiKey = false
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .transformedHeight(this, transformationSpec),
-                    transformation = SurfaceTransformation(transformationSpec),
-                    icon = { Icon(Icons.Rounded.Key, contentDescription = null) },
-                    label = { Text("生成随机密钥") }
-                )
-            }
-
-            if (settings.apiKey.isNotBlank()) {
-                item {
-                    Button(
-                        onClick = {
-                            showApiKey = false
-                            viewModel.clearApiKey()
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .transformedHeight(this, transformationSpec),
-                        transformation = SurfaceTransformation(transformationSpec),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                            contentColor = MaterialTheme.colorScheme.onErrorContainer
-                        ),
-                        icon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null) },
-                        label = { Text("清除密钥") }
-                    )
-                }
-            }
-
             // 稳定性
             item {
                 ListSubHeader(
@@ -357,15 +221,5 @@ fun SettingsScreen(
                 )
             }
         }
-    }
-}
-
-private fun maskApiKey(apiKey: String): String {
-    val trimmed = apiKey.trim()
-    if (trimmed.isEmpty()) return "未启用"
-    return when {
-        trimmed.startsWith("sk-watch-") -> "sk-watch-••••"
-        trimmed.length > 8 -> "${trimmed.take(4)}••••"
-        else -> "••••"
     }
 }

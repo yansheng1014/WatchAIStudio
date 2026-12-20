@@ -4,6 +4,7 @@ import com.yansheng.watchaistudio.data.ApiProbeResult
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -26,7 +27,10 @@ object AiStudioApiClient {
     data class StatusSnapshot(
         val state: String,
         val running: Boolean,
-        val ready: Boolean
+        val ready: Boolean,
+        val accountsTotal: Int = 0,
+        val accountsReady: Int = 0,
+        val accountsAuthRequired: Int = 0
     )
 
     fun fetchStatus(port: Int, timeoutMs: Int = TIMEOUT_MS): Result<StatusSnapshot> {
@@ -43,7 +47,18 @@ object AiStudioApiClient {
             val state = obj["state"]?.jsonPrimitive?.contentOrNull?.uppercase() ?: "UNKNOWN"
             val running = obj["running"]?.jsonPrimitive?.booleanOrNull ?: (state == "RUNNING")
             val ready = obj["ready"]?.jsonPrimitive?.booleanOrNull ?: false
-            StatusSnapshot(state = state, running = running, ready = ready)
+            val accObj = obj["accounts"]?.jsonObject
+            val total = accObj?.get("total")?.jsonPrimitive?.intOrNull ?: 0
+            val accReady = accObj?.get("ready")?.jsonPrimitive?.intOrNull ?: 0
+            val authReq = accObj?.get("auth_required")?.jsonPrimitive?.intOrNull ?: 0
+            StatusSnapshot(
+                state = state,
+                running = running,
+                ready = ready,
+                accountsTotal = total,
+                accountsReady = accReady,
+                accountsAuthRequired = authReq
+            )
         }
     }
 
@@ -123,10 +138,10 @@ object AiStudioApiClient {
         val modelsRes = fetchModels(port, apiKey, timeoutMs)
         val models = modelsRes.getOrDefault(emptyList())
         val isReady = status.ready || (status.running && models.isNotEmpty())
-        val err = if (modelsRes.isFailure && status.running) {
-            modelsRes.exceptionOrNull()?.message
-        } else {
-            null
+        val err = when {
+            status.accountsAuthRequired > 0 && status.accountsReady == 0 -> "Cookie 已失效，请重导"
+            modelsRes.isFailure && status.running -> modelsRes.exceptionOrNull()?.message
+            else -> null
         }
         return ApiProbeResult(
             healthy = isReady,

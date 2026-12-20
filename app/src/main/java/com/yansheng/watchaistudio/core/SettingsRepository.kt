@@ -80,26 +80,28 @@ class SettingsRepository(context: Context) {
     }
 
     /**
-     * 列出 auth/ 目录下所有合规账户文件（按更新时间倒序）。
+     * 列出 auth/ 目录下所有合规账户（按更新时间倒序）。
+     * 原生目录格式：auth/<账户ID>/storage-state.json；若检测到旧版平铺 auth/<ID>.json 会自动迁移。
      */
     @Synchronized
     fun listAccounts(): List<AccountItem> {
         ensureAuthDir()
-        val files = authDir.listFiles() ?: return emptyList()
+        migrateLegacyFlatAccounts()
+        val entries = authDir.listFiles() ?: return emptyList()
         val canonicalRoot = runCatching { authDir.canonicalFile }.getOrNull() ?: return emptyList()
-        return files
+        return entries
             .asSequence()
-            .filter { it.isFile && isSafeFileName(it.name) }
-            .filter { file ->
-                val canonical = runCatching { file.canonicalFile }.getOrNull()
-                canonical != null && canonical.parentFile == canonicalRoot
-            }
-            .map { file ->
+            .filter { it.isDirectory && isSafeAccountId(it.name) }
+            .mapNotNull { dir ->
+                val canonicalDir = runCatching { dir.canonicalFile }.getOrNull() ?: return@mapNotNull null
+                if (canonicalDir.parentFile != canonicalRoot) return@mapNotNull null
+                val stateFile = File(canonicalDir, STORAGE_STATE_FILE)
+                if (!stateFile.isFile) return@mapNotNull null
                 AccountItem(
-                    id = file.name.removeSuffix(".json"),
-                    fileName = file.name,
-                    sizeBytes = file.length(),
-                    updatedAtMs = file.lastModified()
+                    id = dir.name,
+                    fileName = "${dir.name}.json",
+                    sizeBytes = stateFile.length(),
+                    updatedAtMs = stateFile.lastModified()
                 )
             }
             .sortedByDescending { it.updatedAtMs }
@@ -110,14 +112,14 @@ class SettingsRepository(context: Context) {
     fun getAccountCount(): Int = listAccounts().size
 
     /**
-     * 校验、自动归一化并原子保存账户 JSON 文件至 auth/（0600 权限）。
+     * 校验、自动归一化并原子保存账户至 auth/<账户ID>/storage-state.json（目录 0700，文件 0600）。
      * 兼容 4 种导入格式：StorageState 对象、Cookie 数组、Netscape cookies.txt、原始 Cookie 头。
      */
     @Synchronized
     fun importAccount(rawFileName: String?, rawContent: String): Result<AccountItem> {
         return runCatching {
             ensureAuthDir()
-            val fileName = normalizeOrValidateFileName(rawFileName)
+            val accountId = normalizeOrValidateAccountId(rawFileName)
             val rawBytes = rawContent.toByteArray(Charsets.UTF_8)
             require(rawContent.isNotBlank()) { "账户内容不能为空" }
             require(rawBytes.size <= MAX_ACCOUNT_FILE_BYTES) {
@@ -130,8 +132,14 @@ class SettingsRepository(context: Context) {
                 "转换后的账户文件过大（上限 2MB）"
             }
 
-            val target = resolveSafeAccountFile(fileName)
-            val tmpFile = File(authDir, ".tmp_${UUID.randomUUID()}.tmp")
+            val accountDir = resolveSafeAccountDir(accountId)
+            if (!accountDir.exists()) {
+                check(accountDir.mkdirs()) { "创建账户目录失败" }
+            }
+            enforceDirectoryPermissions(accountDir)
+
+            val target = File(accountDir, STORAGE_STATE_FILE)
+            val tmpFile = File(accountDir, ".tmp_${UUID.randomUUID()}.tmp")
             try {
                 tmpFile.outputStream().use { out ->
                     out.write(contentBytes)
@@ -151,9 +159,16 @@ class SettingsRepository(context: Context) {
                 }
             }
 
+            // 同步确保 account.json 存在且处于启用状态
+            val accountCfgFile = File(accountDir, ACCOUNT_CONFIG_FILE)
+            if (!accountCfgFile.exists()) {
+                accountCfgFile.writeText("{\"enabled\":true}\n", Charsets.UTF_8)
+                enforceFilePermissions(accountCfgFile)
+            }
+
             AccountItem(
-                id = target.name.removeSuffix(".json"),
-                fileName = target.name,
+                id = accountId,
+                fileName = "$accountId.json",
                 sizeBytes = target.length(),
                 updatedAtMs = target.lastModified()
             )
@@ -368,20 +383,16 @@ class SettingsRepository(context: Context) {
     }
 
     /**
-     * 根据账户 ID（不含 .json）或完整文件名安全删除账户文件。
+     * 根据账户 ID（或带 .json 后缀）安全递归删除整个账户目录。
      */
     @Synchronized
     fun deleteAccount(idOrFileName: String): Boolean {
         return runCatching {
             ensureAuthDir()
-            val fileName = if (idOrFileName.endsWith(".json", ignoreCase = false)) {
-                idOrFileName
-            } else {
-                "$idOrFileName.json"
-            }
-            val target = resolveSafeAccountFile(fileName)
-            if (target.exists() && target.isFile) {
-                target.delete()
+            val accountId = stripKnownExtension(idOrFileName.trim())
+            val dir = resolveSafeAccountDir(accountId)
+            if (dir.exists() && dir.isDirectory) {
+                dir.deleteRecursively()
             } else {
                 false
             }
@@ -389,16 +400,52 @@ class SettingsRepository(context: Context) {
     }
 
     /**
-     * 清理 auth/ 目录中可能因意外断电残留的临时文件。
+     * 自动将旧版平铺的 auth/<id>.json 迁移到原生目录结构 auth/<id>/storage-state.json。
+     */
+    private fun migrateLegacyFlatAccounts() {
+        runCatching {
+            val files = authDir.listFiles() ?: return
+            for (file in files) {
+                if (!file.isFile || !file.name.endsWith(".json", ignoreCase = true)) continue
+                val id = stripKnownExtension(file.name)
+                if (!isSafeAccountId(id)) continue
+                val dir = resolveSafeAccountDir(id)
+                if (!dir.exists()) dir.mkdirs()
+                enforceDirectoryPermissions(dir)
+                val dest = File(dir, STORAGE_STATE_FILE)
+                if (!dest.exists()) {
+                    file.copyTo(dest, overwrite = false)
+                    enforceFilePermissions(dest)
+                }
+                val cfg = File(dir, ACCOUNT_CONFIG_FILE)
+                if (!cfg.exists()) {
+                    cfg.writeText("{\"enabled\":true}\n", Charsets.UTF_8)
+                    enforceFilePermissions(cfg)
+                }
+                file.delete()
+            }
+        }.onFailure {
+            Log.w(TAG, "Legacy account migration failed", it)
+        }
+    }
+
+    /**
+     * 清理 auth/ 目录及各账户子目录中可能残留的临时文件。
      */
     @Synchronized
     fun cleanupTempFiles() {
         runCatching {
             ensureAuthDir()
-            val files = authDir.listFiles() ?: return
-            for (file in files) {
-                if (file.isFile && file.name.startsWith(".tmp_") && file.name.endsWith(".tmp")) {
-                    file.delete()
+            val entries = authDir.listFiles() ?: return
+            for (entry in entries) {
+                if (entry.isFile && entry.name.startsWith(".tmp_") && entry.name.endsWith(".tmp")) {
+                    entry.delete()
+                } else if (entry.isDirectory) {
+                    entry.listFiles()?.forEach { child ->
+                        if (child.isFile && child.name.startsWith(".tmp_") && child.name.endsWith(".tmp")) {
+                            child.delete()
+                        }
+                    }
                 }
             }
         }.onFailure {
@@ -430,45 +477,38 @@ class SettingsRepository(context: Context) {
         trimmed
     }
 
-    fun validateFileName(rawName: String): Result<String> = runCatching {
-        require(isSafeFileName(rawName)) {
-            "文件名仅允许中英文、数字、._-，禁止 .. 或路径分隔符"
+    private fun stripKnownExtension(name: String): String {
+        return when {
+            name.endsWith(".json", ignoreCase = true) -> name.dropLast(5)
+            name.endsWith(".txt", ignoreCase = true) -> name.dropLast(4)
+            else -> name
         }
-        rawName
     }
 
-    private fun normalizeOrValidateFileName(rawFileName: String?): String {
+    private fun normalizeOrValidateAccountId(rawFileName: String?): String {
         val trimmed = rawFileName?.trim().orEmpty()
         if (trimmed.isEmpty()) {
-            return "account-${System.currentTimeMillis()}.json"
+            return "account-${System.currentTimeMillis()}"
         }
-        val base = if (trimmed.endsWith(".txt", ignoreCase = true)) {
-            trimmed.dropLast(4)
-        } else {
-            trimmed
+        val id = stripKnownExtension(trimmed).trim()
+        require(isSafeAccountId(id)) {
+            "账户名称仅允许中英文、数字、._-，禁止 .. 或路径分隔符"
         }
-        val withExt = if (base.endsWith(".json", ignoreCase = false)) {
-            base
-        } else {
-            "$base.json"
-        }
-        return validateFileName(withExt).getOrThrow()
+        return id
     }
 
-    private fun isSafeFileName(name: String): Boolean {
-        if (name.isEmpty() || name.length > MAX_FILE_NAME_LENGTH) return false
-        if (name.startsWith('.')) return false
-        if (name.contains("..")) return false
-        if (name.contains('/') || name.contains('\\')) return false
-        if (!name.endsWith(".json", ignoreCase = false)) return false
-        if (name == ".json") return false
-        return SAFE_FILENAME_REGEX.matches(name)
+    private fun isSafeAccountId(id: String): Boolean {
+        if (id.isEmpty() || id.length > MAX_FILE_NAME_LENGTH) return false
+        if (id.startsWith('.')) return false
+        if (id.contains("..")) return false
+        if (id.contains('/') || id.contains('\\')) return false
+        return SAFE_ACCOUNT_ID_REGEX.matches(id)
     }
 
-    private fun resolveSafeAccountFile(fileName: String): File {
-        require(isSafeFileName(fileName)) { "非法账户文件名: $fileName" }
+    private fun resolveSafeAccountDir(accountId: String): File {
+        require(isSafeAccountId(accountId)) { "非法账户名: $accountId" }
         val canonicalRoot = authDir.canonicalFile
-        val candidate = File(canonicalRoot, fileName)
+        val candidate = File(canonicalRoot, accountId)
         val canonicalTarget = candidate.canonicalFile
         require(canonicalTarget.parentFile == canonicalRoot) {
             "检测到非法路径穿越，已拒绝访问"
@@ -520,6 +560,8 @@ class SettingsRepository(context: Context) {
         const val MAX_ACCOUNT_FILE_BYTES = 2 * 1024 * 1024
         private const val MODE_DIR_0700 = 0b111_000_000
         private const val MODE_FILE_0600 = 0b110_000_000
-        private val SAFE_FILENAME_REGEX = Regex("^[\\p{L}\\p{N}._-]+\\.json$")
+        const val STORAGE_STATE_FILE = "storage-state.json"
+        const val ACCOUNT_CONFIG_FILE = "account.json"
+        private val SAFE_ACCOUNT_ID_REGEX = Regex("^[\\p{L}\\p{N}._-]+$")
     }
 }

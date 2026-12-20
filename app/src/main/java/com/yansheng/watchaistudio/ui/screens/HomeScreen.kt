@@ -15,9 +15,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -77,6 +79,7 @@ private enum class CoreVisualState {
     STOPPED, STARTING, RUNNING, ERROR
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     viewModel: WatchAiStudioViewModel,
@@ -225,34 +228,74 @@ fun HomeScreen(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        val inlineError = runtime.errorMessage?.takeIf { runtime.isRunning && it.isNotBlank() }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .combinedClickable(
+                                    onClick = {
+                                        if (runtime.isRunning && !isProbing) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            viewModel.probeHealthNow()
+                                        }
+                                    },
+                                    onLongClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        viewModel.copyToClipboard("api_url", listenAddress, "已复制接口地址")
+                                    }
+                                ),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Text(
-                                text = listenAddress,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .basicMarquee(iterations = Int.MAX_VALUE),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1
-                            )
-                            val (badgeText, badgeColor) = when {
-                                isProbing -> "探活中" to MaterialTheme.colorScheme.primary
-                                runtime.isRunning && runtime.healthy -> "就绪" to MaterialTheme.colorScheme.secondary
-                                accounts.isEmpty() -> "待导入" to MaterialTheme.colorScheme.tertiary
-                                runtime.isRunning || runtime.isStarting || runtime.generationState == "STARTING" ->
-                                    "拉取中" to MaterialTheme.colorScheme.tertiary
-                                else -> "本机" to MaterialTheme.colorScheme.onSurfaceVariant
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = listenAddress,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .basicMarquee(iterations = Int.MAX_VALUE),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1
+                                )
+                                val (badgeText, badgeColor) = when {
+                                    isProbing -> "探活中" to MaterialTheme.colorScheme.primary
+                                    runtime.isRunning && runtime.healthy -> "就绪" to MaterialTheme.colorScheme.secondary
+                                    accounts.isEmpty() -> "待导入" to MaterialTheme.colorScheme.tertiary
+                                    runtime.isRunning || runtime.isStarting || runtime.generationState == "STARTING" ->
+                                        "拉取中" to MaterialTheme.colorScheme.tertiary
+                                    else -> "本机" to MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                Text(
+                                    text = badgeText,
+                                    style = MaterialTheme.typography.bodyExtraSmall,
+                                    color = badgeColor,
+                                    maxLines = 1
+                                )
                             }
+
                             Text(
-                                text = badgeText,
+                                text = "长按复制 · 不鉴权 Key 随便填",
                                 style = MaterialTheme.typography.bodyExtraSmall,
-                                color = badgeColor,
-                                maxLines = 1
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
+
+                            if (inlineError != null) {
+                                Text(
+                                    text = inlineError,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .basicMarquee(iterations = Int.MAX_VALUE),
+                                    style = MaterialTheme.typography.bodyExtraSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    maxLines = 1
+                                )
+                            }
                         }
 
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

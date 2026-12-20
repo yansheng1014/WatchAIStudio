@@ -161,6 +161,18 @@ class WatchAiStudioViewModel(application: Application) : AndroidViewModel(applic
     }
 
     /**
+     * 复制文本到系统剪贴板并给出简短提示（用于长按复制 API 地址或模型 ID）。
+     */
+    fun copyToClipboard(label: String, text: String, toast: String = "已复制") {
+        val cm = getApplication<Application>().getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+            as? android.content.ClipboardManager
+        if (cm != null) {
+            cm.setPrimaryClip(android.content.ClipData.newPlainText(label, text))
+            _toastMessage.value = toast
+        }
+    }
+
+    /**
      * 清空内存中的脱敏日志缓冲。
      */
     fun clearLogs() {

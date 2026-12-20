@@ -103,16 +103,20 @@ class AiStudioProcessManager(private val context: Context) {
             val listenAddr = "127.0.0.1:$port"
             val previewPort = if (port <= 65533) port + 2 else port - 2
             val previewAddr = "127.0.0.1:$previewPort"
-            val trimmedKey = settings.apiKey.trim()
 
-            // 同步写出 0600 权限 .env，确保内核无论读 .env 还是环境变量均严格一致
+            // 若开启本地代理，启动前快速探活并在日志给出明确提醒（不阻断启动）
+            if (validatedProxy != null && !isLocalProxyReachable(validatedProxy)) {
+                appendSanitizedLog("[WARN] 本地代理未连通 ($validatedProxy)，请先开启代理软件", onLog)
+            }
+
+            // 同步写出 0600 权限 .env，确保内核无论读 .env 还是环境变量均严格一致（本机回环免鉴权，Key 随便填）
             writeDotEnvFile(
                 envFile = File(context.filesDir, ".env"),
                 listenAddr = listenAddr,
                 previewAddr = previewAddr,
                 authDirPath = authDir.absolutePath,
                 proxyUrl = validatedProxy,
-                apiKey = trimmedKey,
+                apiKey = "",
                 profile = profile
             )
 
@@ -167,11 +171,7 @@ class AiStudioProcessManager(private val context: Context) {
                 env.remove("PROXY")
             }
 
-            if (trimmedKey.isNotEmpty()) {
-                env["PROXY_API_KEY"] = trimmedKey
-            } else {
-                env.remove("PROXY_API_KEY")
-            }
+            env.remove("PROXY_API_KEY")
 
             val proc = pb.start()
             process = proc
@@ -242,6 +242,19 @@ class AiStudioProcessManager(private val context: Context) {
             Log.w(TAG, "Error stopping aistudio2api", e)
             runCatching { p.destroyForcibly() }
         }
+    }
+
+    private fun isLocalProxyReachable(proxyUrl: String): Boolean {
+        return runCatching {
+            val uri = java.net.URI(proxyUrl)
+            val host = uri.host ?: return true
+            if (host != "127.0.0.1" && host != "localhost") return true
+            val port = if (uri.port > 0) uri.port else 7890
+            java.net.Socket().use { s ->
+                s.connect(java.net.InetSocketAddress(host, port), 350)
+            }
+            true
+        }.getOrDefault(false)
     }
 
     private fun writeDotEnvFile(
