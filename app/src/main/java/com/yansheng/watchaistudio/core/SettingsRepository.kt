@@ -7,7 +7,17 @@ import com.yansheng.watchaistudio.data.AccountItem
 import com.yansheng.watchaistudio.data.AppSettings
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.put
 import java.io.File
 import java.net.URI
 import java.util.UUID
@@ -100,22 +110,25 @@ class SettingsRepository(context: Context) {
     fun getAccountCount(): Int = listAccounts().size
 
     /**
-     * 校验并原子保存账户 JSON 文件至 auth/（0600 权限）。
+     * 校验、自动归一化并原子保存账户 JSON 文件至 auth/（0600 权限）。
+     * 兼容 4 种导入格式：StorageState 对象、Cookie 数组、Netscape cookies.txt、原始 Cookie 头。
      */
     @Synchronized
     fun importAccount(rawFileName: String?, rawContent: String): Result<AccountItem> {
         return runCatching {
             ensureAuthDir()
             val fileName = normalizeOrValidateFileName(rawFileName)
-            val contentBytes = rawContent.toByteArray(Charsets.UTF_8)
-            require(rawContent.isNotBlank()) { "账户 JSON 内容不能为空" }
-            require(contentBytes.size <= MAX_ACCOUNT_FILE_BYTES) {
+            val rawBytes = rawContent.toByteArray(Charsets.UTF_8)
+            require(rawContent.isNotBlank()) { "账户内容不能为空" }
+            require(rawBytes.size <= MAX_ACCOUNT_FILE_BYTES) {
                 "账户文件过大（上限 2MB）"
             }
 
-            val element = runCatching { json.parseToJsonElement(rawContent) }
-                .getOrElse { throw IllegalArgumentException("不是合法的 JSON 格式: ${it.message}") }
-            require(element is JsonObject) { "账户文件根节点必须是 JSON 对象（{ ... }）" }
+            val normalizedJson = normalizeAccountPayloadToStorageState(rawContent)
+            val contentBytes = normalizedJson.toByteArray(Charsets.UTF_8)
+            require(contentBytes.size <= MAX_ACCOUNT_FILE_BYTES) {
+                "转换后的账户文件过大（上限 2MB）"
+            }
 
             val target = resolveSafeAccountFile(fileName)
             val tmpFile = File(authDir, ".tmp_${UUID.randomUUID()}.tmp")
@@ -126,7 +139,6 @@ class SettingsRepository(context: Context) {
                 }
                 enforceFilePermissions(tmpFile)
                 if (!tmpFile.renameTo(target)) {
-                    // 部分文件系统不支持直接覆盖 renameTo，先删除旧文件再重命名
                     if (target.exists()) {
                         target.delete()
                     }
@@ -145,6 +157,213 @@ class SettingsRepository(context: Context) {
                 sizeBytes = target.length(),
                 updatedAtMs = target.lastModified()
             )
+        }
+    }
+
+    private data class NormalizedCookie(
+        val name: String,
+        val value: String,
+        val domain: String,
+        val path: String,
+        val expires: Double,
+        val httpOnly: Boolean,
+        val secure: Boolean,
+        val sameSite: String
+    )
+
+    private fun normalizeAccountPayloadToStorageState(rawInput: String): String {
+        val text = rawInput.removePrefix("\uFEFF").trim()
+        require(text.isNotEmpty()) { "账户内容不能为空" }
+
+        var origins: JsonArray = JsonArray(emptyList())
+        val rawCookies: List<NormalizedCookie> = when {
+            text.startsWith("{") -> {
+                val root = runCatching { json.parseToJsonElement(text) }
+                    .getOrElse { throw IllegalArgumentException("JSON 格式无效: ${it.message}") }
+                val obj = root as? JsonObject
+                    ?: throw IllegalArgumentException("JSON 对象格式无效")
+                val cookiesElem = obj["cookies"] as? JsonArray
+                    ?: throw IllegalArgumentException("JSON 对象缺少 cookies 数组字段")
+                val originsElem = obj["origins"] as? JsonArray
+                if (originsElem != null) {
+                    origins = originsElem
+                }
+                parseCookieJsonArray(cookiesElem)
+            }
+            text.startsWith("[") -> {
+                val root = runCatching { json.parseToJsonElement(text) }
+                    .getOrElse { throw IllegalArgumentException("Cookie JSON 数组格式无效: ${it.message}") }
+                val arr = root as? JsonArray
+                    ?: throw IllegalArgumentException("Cookie JSON 数组格式无效")
+                parseCookieJsonArray(arr)
+            }
+            text.contains('\t') -> parseNetscapeCookies(text)
+            else -> parseCookieHeader(text)
+        }
+
+        val deduped = LinkedHashMap<Triple<String, String, String>, NormalizedCookie>()
+        for (c in rawCookies) {
+            deduped[Triple(c.domain.lowercase(), c.path, c.name)] = c
+        }
+        val finalCookies = deduped.values.toList()
+        require(finalCookies.isNotEmpty()) {
+            "未解析到有效的 Google Cookie（请确认包含 .google.com 域 Cookie）"
+        }
+
+        val names = finalCookies.map { it.name }.toSet()
+        val hasAuthCookie = names.contains("__Secure-1PSID") ||
+            names.contains("__Secure-3PSID") ||
+            names.contains("SAPISID")
+        require(hasAuthCookie) {
+            "缺少登录态 Cookie（需包含 __Secure-1PSID / SAPISID 等），请在已登录 AI Studio 的浏览器中导出"
+        }
+
+        val stateObj = buildJsonObject {
+            put("cookies", buildJsonArray {
+                for (c in finalCookies) {
+                    add(buildJsonObject {
+                        put("name", c.name)
+                        put("value", c.value)
+                        put("domain", c.domain)
+                        put("path", c.path)
+                        put("expires", c.expires)
+                        put("httpOnly", c.httpOnly)
+                        put("secure", c.secure)
+                        put("sameSite", c.sameSite)
+                    })
+                }
+            })
+            put("origins", origins)
+        }
+        return stateObj.toString()
+    }
+
+    private fun parseCookieJsonArray(array: JsonArray): List<NormalizedCookie> {
+        val result = ArrayList<NormalizedCookie>(array.size)
+        for (elem in array) {
+            val obj = elem as? JsonObject ?: continue
+            val name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val value = (obj["value"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val domain = (obj["domain"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            if (name.isEmpty() || value.isEmpty() || !isGoogleCookieDomain(domain)) continue
+            if (hasNonEmptyPartitionKey(obj["partitionKey"])) continue
+
+            val session = (obj["session"] as? JsonPrimitive)?.booleanOrNull ?: false
+            val expiresVal = (obj["expires"] as? JsonPrimitive)?.doubleOrNull
+            val expDateVal = (obj["expirationDate"] as? JsonPrimitive)?.doubleOrNull
+            val expires = when {
+                session -> -1.0
+                expiresVal != null && expiresVal != 0.0 -> expiresVal
+                expDateVal != null && expDateVal != 0.0 -> expDateVal
+                else -> -1.0
+            }
+            val path = (obj["path"] as? JsonPrimitive)?.contentOrNull?.ifBlank { "/" } ?: "/"
+            val httpOnly = (obj["httpOnly"] as? JsonPrimitive)?.booleanOrNull ?: false
+            val secure = (obj["secure"] as? JsonPrimitive)?.booleanOrNull ?: false
+            val rawSameSite = (obj["sameSite"] as? JsonPrimitive)?.contentOrNull
+            result.add(
+                NormalizedCookie(
+                    name = name,
+                    value = value,
+                    domain = domain,
+                    path = path,
+                    expires = expires,
+                    httpOnly = httpOnly,
+                    secure = secure,
+                    sameSite = normalizeSameSite(rawSameSite)
+                )
+            )
+        }
+        return result
+    }
+
+    private fun parseNetscapeCookies(text: String): List<NormalizedCookie> {
+        val result = ArrayList<NormalizedCookie>()
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            val httpOnly = line.startsWith("#HttpOnly_", ignoreCase = true)
+            val effective = if (httpOnly) {
+                line.substring("#HttpOnly_".length)
+            } else if (line.startsWith("#")) {
+                continue
+            } else {
+                line
+            }
+            val cols = effective.split('\t')
+            if (cols.size < 7) continue
+            val domain = cols[0].trim()
+            val path = cols[2].trim().ifEmpty { "/" }
+            val secure = cols[3].trim().equals("TRUE", ignoreCase = true)
+            val expires = cols[4].trim().toDoubleOrNull()?.takeIf { it > 0.0 } ?: -1.0
+            val name = cols[5].trim()
+            val value = cols[6]
+            if (name.isEmpty() || value.isEmpty() || !isGoogleCookieDomain(domain)) continue
+            result.add(
+                NormalizedCookie(
+                    name = name,
+                    value = value,
+                    domain = domain,
+                    path = path,
+                    expires = expires,
+                    httpOnly = httpOnly,
+                    secure = secure,
+                    sameSite = if (secure) "None" else "Lax"
+                )
+            )
+        }
+        return result
+    }
+
+    private fun parseCookieHeader(text: String): List<NormalizedCookie> {
+        val cleaned = text
+            .replace("\r", "")
+            .replace("\n", "; ")
+            .removePrefix("Cookie:")
+            .removePrefix("cookie:")
+            .trim()
+        val result = ArrayList<NormalizedCookie>()
+        for (pair in cleaned.split(';')) {
+            val idx = pair.indexOf('=')
+            if (idx <= 0) continue
+            val name = pair.substring(0, idx).trim()
+            val value = pair.substring(idx + 1).trim()
+            if (name.isEmpty() || value.isEmpty()) continue
+            result.add(
+                NormalizedCookie(
+                    name = name,
+                    value = value,
+                    domain = ".google.com",
+                    path = "/",
+                    expires = -1.0,
+                    httpOnly = name.startsWith("__Secure-") || name.endsWith("SID") || name == "NID",
+                    secure = true,
+                    sameSite = "Lax"
+                )
+            )
+        }
+        return result
+    }
+
+    private fun isGoogleCookieDomain(domain: String): Boolean {
+        val clean = domain.trim().removePrefix(".").lowercase()
+        return clean == "google.com" || clean.endsWith(".google.com")
+    }
+
+    private fun hasNonEmptyPartitionKey(elem: JsonElement?): Boolean {
+        if (elem == null || elem is JsonNull) return false
+        return when (elem) {
+            is JsonPrimitive -> !elem.contentOrNull.isNullOrBlank()
+            is JsonObject -> elem.isNotEmpty()
+            is JsonArray -> elem.isNotEmpty()
+        }
+    }
+
+    private fun normalizeSameSite(raw: String?): String {
+        return when (raw?.trim()?.lowercase()) {
+            "none", "no_restriction" -> "None"
+            "strict" -> "Strict"
+            else -> "Lax"
         }
     }
 
@@ -213,7 +432,7 @@ class SettingsRepository(context: Context) {
 
     fun validateFileName(rawName: String): Result<String> = runCatching {
         require(isSafeFileName(rawName)) {
-            "文件名仅允许 [a-zA-Z0-9._-]，禁止 .. 或路径分隔符，且必须以 .json 结尾"
+            "文件名仅允许中英文、数字、._-，禁止 .. 或路径分隔符"
         }
         rawName
     }
@@ -223,10 +442,15 @@ class SettingsRepository(context: Context) {
         if (trimmed.isEmpty()) {
             return "account-${System.currentTimeMillis()}.json"
         }
-        val withExt = if (trimmed.endsWith(".json", ignoreCase = false)) {
-            trimmed
+        val base = if (trimmed.endsWith(".txt", ignoreCase = true)) {
+            trimmed.dropLast(4)
         } else {
-            "$trimmed.json"
+            trimmed
+        }
+        val withExt = if (base.endsWith(".json", ignoreCase = false)) {
+            base
+        } else {
+            "$base.json"
         }
         return validateFileName(withExt).getOrThrow()
     }
@@ -296,6 +520,6 @@ class SettingsRepository(context: Context) {
         const val MAX_ACCOUNT_FILE_BYTES = 2 * 1024 * 1024
         private const val MODE_DIR_0700 = 0b111_000_000
         private const val MODE_FILE_0600 = 0b110_000_000
-        private val SAFE_FILENAME_REGEX = Regex("^[a-zA-Z0-9._-]+\\.json$")
+        private val SAFE_FILENAME_REGEX = Regex("^[\\p{L}\\p{N}._-]+\\.json$")
     }
 }

@@ -2,6 +2,8 @@ package com.yansheng.watchaistudio.core
 
 import com.yansheng.watchaistudio.data.ApiProbeResult
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -9,68 +11,134 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * 轻量本机 API 探活客户端：
- * 纯原生 HttpURLConnection（零额外第三方网络库依赖），仅访问 127.0.0.1 回环地址，
- * 短超时（3s），禁用重定向，用于探测 /health 与 /v1/models。
+ * 轻量本机 API 探活与控制客户端：
+ * 纯原生 HttpURLConnection，严格锁定 127.0.0.1 回环地址，
+ * 通过 /api/status 检查真实生成服务状态，通过 /v1/models 拉取模型列表，
+ * 并支持在生成服务处于 STOPPED 时调用 POST /api/control/start 自动唤醒。
  */
 object AiStudioApiClient {
 
-    private const val TIMEOUT_MS = 3000
+    private const val TIMEOUT_MS = 4000
     private const val MAX_RESPONSE_BYTES = 512 * 1024
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    /**
-     * 探测 http://127.0.0.1:<port>/health。
-     */
-    fun checkHealth(port: Int, timeoutMs: Int = TIMEOUT_MS): Result<Boolean> {
+    data class StatusSnapshot(
+        val state: String,
+        val running: Boolean,
+        val ready: Boolean
+    )
+
+    fun fetchStatus(port: Int, timeoutMs: Int = TIMEOUT_MS): Result<StatusSnapshot> {
         return runCatching {
-            val (code, body) = getLoopback(port, "/health", apiKey = "", timeoutMs = timeoutMs)
-            if (code !in 200..299) {
-                return@runCatching false
-            }
-            if (body.isBlank()) return@runCatching true
-            val obj = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
-            val status = obj?.get("status")?.jsonPrimitive?.content
-            status == null || status.equals("ok", ignoreCase = true)
+            val (code, body) = requestLoopback(
+                method = "GET",
+                port = port,
+                path = "/api/status",
+                apiKey = "",
+                timeoutMs = timeoutMs
+            )
+            check(code in 200..299) { "HTTP $code" }
+            val obj = json.parseToJsonElement(body).jsonObject
+            val state = obj["state"]?.jsonPrimitive?.contentOrNull?.uppercase() ?: "UNKNOWN"
+            val running = obj["running"]?.jsonPrimitive?.booleanOrNull ?: (state == "RUNNING")
+            val ready = obj["ready"]?.jsonPrimitive?.booleanOrNull ?: false
+            StatusSnapshot(state = state, running = running, ready = ready)
         }
     }
 
     /**
-     * 获取 http://127.0.0.1:<port>/v1/models 中的模型数量。
+     * 唤醒处于 STOPPED 状态的生成服务。
      */
-    fun fetchModelCount(
+    fun triggerControlStart(port: Int, timeoutMs: Int = TIMEOUT_MS): Result<Boolean> {
+        return runCatching {
+            val (code, _) = requestLoopback(
+                method = "POST",
+                port = port,
+                path = "/api/control/start",
+                apiKey = "",
+                timeoutMs = timeoutMs
+            )
+            code in 200..299
+        }
+    }
+
+    /**
+     * 拉取 http://127.0.0.1:<port>/v1/models 中的模型 ID 列表。
+     */
+    fun fetchModels(
         port: Int,
         apiKey: String = "",
         timeoutMs: Int = TIMEOUT_MS
-    ): Result<Int> {
+    ): Result<List<String>> {
         return runCatching {
-            val (code, body) = getLoopback(port, "/v1/models", apiKey = apiKey, timeoutMs = timeoutMs)
-            check(code in 200..299) { "HTTP $code" }
+            val (code, body) = requestLoopback(
+                method = "GET",
+                port = port,
+                path = "/v1/models",
+                apiKey = apiKey,
+                timeoutMs = timeoutMs
+            )
+            if (code !in 200..299) {
+                val errMsg = runCatching {
+                    json.parseToJsonElement(body).jsonObject["error"]
+                        ?.jsonObject?.get("message")?.jsonPrimitive?.contentOrNull
+                }.getOrNull()
+                throw IllegalStateException(errMsg ?: "HTTP $code")
+            }
             val root = json.parseToJsonElement(body).jsonObject
-            root["data"]?.jsonArray?.size ?: 0
+            val arr = root["data"]?.jsonArray ?: return@runCatching emptyList()
+            arr.mapNotNull { item ->
+                runCatching { item.jsonObject["id"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+            }.distinct()
         }
     }
 
     /**
-     * 组合探活：先检查 /health，健康后再读取 /v1/models 数量。
+     * 组合探活：先查 /api/status 确认真实生成状态，再拉取 /v1/models。
      */
     fun probe(port: Int, apiKey: String = "", timeoutMs: Int = TIMEOUT_MS): ApiProbeResult {
-        val healthRes = checkHealth(port, timeoutMs)
-        val healthy = healthRes.getOrDefault(false)
-        if (!healthy) {
-            val err = healthRes.exceptionOrNull()?.message
-            return ApiProbeResult(healthy = false, modelCount = 0, errorMessage = err)
+        val statusRes = fetchStatus(port, timeoutMs)
+        if (statusRes.isFailure) {
+            return ApiProbeResult(
+                healthy = false,
+                generationState = "STOPPED",
+                modelCount = 0,
+                models = emptyList(),
+                errorMessage = statusRes.exceptionOrNull()?.message
+            )
         }
-        val modelsRes = fetchModelCount(port, apiKey, timeoutMs)
+        val status = statusRes.getOrThrow()
+        if (!status.running && status.state == "STOPPED") {
+            return ApiProbeResult(
+                healthy = false,
+                generationState = "STOPPED",
+                modelCount = 0,
+                models = emptyList(),
+                errorMessage = "生成服务未激活"
+            )
+        }
+
+        val modelsRes = fetchModels(port, apiKey, timeoutMs)
+        val models = modelsRes.getOrDefault(emptyList())
+        val isReady = status.ready || (status.running && models.isNotEmpty())
+        val err = if (modelsRes.isFailure && status.running) {
+            modelsRes.exceptionOrNull()?.message
+        } else {
+            null
+        }
         return ApiProbeResult(
-            healthy = true,
-            modelCount = modelsRes.getOrDefault(0),
-            errorMessage = null
+            healthy = isReady,
+            generationState = status.state,
+            modelCount = models.size,
+            models = models,
+            errorMessage = err
         )
     }
 
-    private fun getLoopback(
+    private fun requestLoopback(
+        method: String,
         port: Int,
         path: String,
         apiKey: String,
@@ -78,18 +146,25 @@ object AiStudioApiClient {
     ): Pair<Int, String> {
         val url = URL("http://127.0.0.1:$port$path")
         val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
+            requestMethod = method
             connectTimeout = timeoutMs
             readTimeout = timeoutMs
             instanceFollowRedirects = false
             useCaches = false
             setRequestProperty("Accept", "application/json")
+            if (method == "POST") {
+                setRequestProperty("Content-Type", "application/json")
+                doOutput = true
+            }
             val trimmedKey = apiKey.trim()
             if (trimmedKey.isNotEmpty()) {
                 setRequestProperty("Authorization", "Bearer $trimmedKey")
             }
         }
         return try {
+            if (method == "POST") {
+                conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+            }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.use { input ->

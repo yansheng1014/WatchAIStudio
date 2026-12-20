@@ -1,8 +1,10 @@
 package com.yansheng.watchaistudio.core
 
 import android.content.Context
+import android.system.Os
 import android.util.Log
 import com.yansheng.watchaistudio.data.AppSettings
+import com.yansheng.watchaistudio.data.MemoryProfile
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -99,20 +101,47 @@ class AiStudioProcessManager(private val context: Context) {
 
             val profile = settings.memoryProfile
             val listenAddr = "127.0.0.1:$port"
-            val pb = ProcessBuilder(bin.absolutePath)
+            val previewPort = if (port <= 65533) port + 2 else port - 2
+            val previewAddr = "127.0.0.1:$previewPort"
+            val trimmedKey = settings.apiKey.trim()
+
+            // 同步写出 0600 权限 .env，确保内核无论读 .env 还是环境变量均严格一致
+            writeDotEnvFile(
+                envFile = File(context.filesDir, ".env"),
+                listenAddr = listenAddr,
+                previewAddr = previewAddr,
+                authDirPath = authDir.absolutePath,
+                proxyUrl = validatedProxy,
+                apiKey = trimmedKey,
+                profile = profile
+            )
+
+            val args = mutableListOf(
+                bin.absolutePath,
+                "-listen", listenAddr,
+                "-auth", authDir.absolutePath
+            )
+            if (validatedProxy != null) {
+                args.add("-proxy")
+                args.add(validatedProxy)
+            }
+            val pb = ProcessBuilder(args)
             pb.directory(context.filesDir)
             pb.redirectErrorStream(true)
 
             val env = pb.environment()
             env["LISTEN_ADDR"] = listenAddr
+            env["PREVIEW_LISTEN_ADDR"] = previewAddr
             env["AISTUDIO_AUTH_STATES"] = authDir.absolutePath
             env["AUTO_START"] = "true"
             env["LOG_FILE"] = "false"
             env["REQUEST_BODY_LOG"] = "false"
 
-            // SpiderMonkey WAA 轻量后端 + 单并发低内存策略
+            // SpiderMonkey WAA 轻量后端 + 单并发低内存策略 + 默认仅走 Playground（关闭 Build 通道防风控）
             env["WAA_BACKEND"] = "spidermonkey"
             env["WAA_HEAP_MB"] = profile.waaHeapMb.toString()
+            env["UPSTREAM_CHANNELS"] = "playground"
+            env["BUILD_CHAT_MODELS"] = "false"
             env["WARM_WORKER_LIMIT"] = "0"
             env["MAX_ACTIVE_WORKERS"] = "1"
             env["PER_ACCOUNT_CONCURRENCY"] = "1"
@@ -132,15 +161,12 @@ class AiStudioProcessManager(private val context: Context) {
             env["GOMAXPROCS"] = "2"
             env["SSL_CERT_DIR"] = ANDROID_CA_DIRS
 
-            // 可选代理（默认对接 WatchMeta 127.0.0.1:7890）
             if (validatedProxy != null) {
                 env["PROXY"] = validatedProxy
             } else {
                 env.remove("PROXY")
             }
 
-            // 可选本地 API 访问密钥
-            val trimmedKey = settings.apiKey.trim()
             if (trimmedKey.isNotEmpty()) {
                 env["PROXY_API_KEY"] = trimmedKey
             } else {
@@ -216,6 +242,43 @@ class AiStudioProcessManager(private val context: Context) {
             Log.w(TAG, "Error stopping aistudio2api", e)
             runCatching { p.destroyForcibly() }
         }
+    }
+
+    private fun writeDotEnvFile(
+        envFile: File,
+        listenAddr: String,
+        previewAddr: String,
+        authDirPath: String,
+        proxyUrl: String?,
+        apiKey: String,
+        profile: MemoryProfile
+    ) {
+        val sb = StringBuilder()
+        sb.appendLine("LISTEN_ADDR=$listenAddr")
+        sb.appendLine("PREVIEW_LISTEN_ADDR=$previewAddr")
+        sb.appendLine("AISTUDIO_AUTH_STATES=$authDirPath")
+        sb.appendLine("AUTO_START=true")
+        sb.appendLine("LOG_FILE=false")
+        sb.appendLine("REQUEST_BODY_LOG=false")
+        sb.appendLine("ADMIN_AUTH_ENABLED=false")
+        sb.appendLine("WAA_BACKEND=spidermonkey")
+        sb.appendLine("WAA_HEAP_MB=${profile.waaHeapMb}")
+        sb.appendLine("UPSTREAM_CHANNELS=playground")
+        sb.appendLine("BUILD_CHAT_MODELS=false")
+        sb.appendLine("WARM_WORKER_LIMIT=0")
+        sb.appendLine("MAX_ACTIVE_WORKERS=1")
+        sb.appendLine("PER_ACCOUNT_CONCURRENCY=1")
+        sb.appendLine("CLEANUP_ENABLED=true")
+        sb.appendLine("CLEANUP_INTERVAL_SECONDS=30")
+        sb.appendLine("CLEANUP_GO_HEAP_MB=${profile.cleanupGoHeapMb}")
+        sb.appendLine("CLEANUP_MEMORY_HIGH_MB=${profile.cleanupHighMb}")
+        sb.appendLine("CLEANUP_MEMORY_CRITICAL_MB=${profile.cleanupCriticalMb}")
+        sb.appendLine("CLEANUP_IDLE_SECONDS=180")
+        sb.appendLine("CLEANUP_ACTION_GAP_SECONDS=120")
+        sb.appendLine("PROXY=${proxyUrl.orEmpty()}")
+        sb.appendLine("PROXY_API_KEY=$apiKey")
+        envFile.writeText(sb.toString(), Charsets.UTF_8)
+        runCatching { Os.chmod(envFile.absolutePath, 0b110_000_000) }
     }
 
     private fun appendSanitizedLog(raw: String, onLog: (String) -> Unit) {

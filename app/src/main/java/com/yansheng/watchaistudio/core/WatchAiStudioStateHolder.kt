@@ -28,7 +28,9 @@ object WatchAiStudioStateHolder {
                 rssMb = 0,
                 peakRssMb = 0,
                 healthy = false,
+                generationState = "STARTING",
                 modelCount = 0,
+                models = emptyList(),
                 accountCount = accountCount,
                 listenAddr = listenAddr,
                 errorMessage = null,
@@ -54,9 +56,11 @@ object WatchAiStudioStateHolder {
         pid: Int,
         rssMb: Int,
         healthy: Boolean,
-        modelCount: Int,
+        generationState: String,
+        models: List<String>,
         accountCount: Int,
-        uptimeSec: Long
+        uptimeSec: Long,
+        errorMessage: String? = null
     ) {
         _runtime.update { old ->
             val newPeak = maxOf(old.peakRssMb, rssMb)
@@ -65,9 +69,12 @@ object WatchAiStudioStateHolder {
                 rssMb = rssMb,
                 peakRssMb = newPeak,
                 healthy = healthy,
-                modelCount = modelCount,
+                generationState = generationState,
+                modelCount = models.size,
+                models = models,
                 accountCount = accountCount,
-                uptimeSec = uptimeSec
+                uptimeSec = uptimeSec,
+                errorMessage = errorMessage
             )
         }
     }
@@ -88,7 +95,9 @@ object WatchAiStudioStateHolder {
                 pid = -1,
                 rssMb = 0,
                 healthy = false,
+                generationState = "STOPPED",
                 modelCount = 0,
+                models = emptyList(),
                 accountCount = accountCount,
                 listenAddr = listenAddr,
                 errorMessage = errorMessage,

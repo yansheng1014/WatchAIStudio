@@ -140,6 +140,7 @@ class AiStudioForegroundService : Service() {
     private fun startMonitorLoop(port: Int, apiKey: String, hardFuseMb: Int) {
         monitorJob?.cancel()
         monitorJob = scope.launch {
+            var lastAutoWakeMs = 0L
             while (isActive && processManager.isRunning()) {
                 val pid = processManager.getPid()
                 val rssMb = processManager.readRssMb()
@@ -147,16 +148,34 @@ class AiStudioForegroundService : Service() {
                 val accountCount = settingsRepo.getAccountCount()
                 val uptimeSec = ((SystemClock.elapsedRealtime() - startElapsedMs) / 1000L).coerceAtLeast(0L)
 
+                // 如果内核 HTTP 管理口已就绪但生成服务仍为 STOPPED 且本地有账户，自动触发 /api/control/start
+                val nowMs = SystemClock.elapsedRealtime()
+                if (probe.generationState == "STOPPED" && accountCount > 0 && nowMs - lastAutoWakeMs >= AUTO_WAKE_COOLDOWN_MS) {
+                    lastAutoWakeMs = nowMs
+                    WatchAiStudioStateHolder.appendLog("检测到生成服务未激活，正在自动唤醒...")
+                    val wakeOk = AiStudioApiClient.triggerControlStart(port).getOrDefault(false)
+                    if (!wakeOk) {
+                        WatchAiStudioStateHolder.appendLog("[WARN] 自动唤醒失败，请检查代理或账户状态")
+                    }
+                }
+
                 WatchAiStudioStateHolder.updatePoll(
                     pid = pid,
                     rssMb = rssMb,
                     healthy = probe.healthy,
-                    modelCount = probe.modelCount,
+                    generationState = probe.generationState,
+                    models = probe.models,
                     accountCount = accountCount,
-                    uptimeSec = uptimeSec
+                    uptimeSec = uptimeSec,
+                    errorMessage = probe.errorMessage
                 )
 
-                val statusPrefix = if (probe.healthy) "就绪" else "探活中"
+                val statusPrefix = when {
+                    probe.healthy -> "就绪"
+                    probe.generationState == "STARTING" -> "拉取模型中"
+                    accountCount == 0 -> "待导入账户"
+                    else -> "启动中"
+                }
                 val memText = if (rssMb > 0) "${rssMb}MB" else "--"
                 val notifText = "$statusPrefix · 内存 $memText · 模型 ${probe.modelCount}"
                 updateNotification(notifText, isRunning = true)
@@ -362,6 +381,7 @@ class AiStudioForegroundService : Service() {
         private const val MAX_AUTO_CRASH_RESTARTS = 3
         private const val CRASH_RESTART_DELAY_MS = 2000L
         private const val CRASH_WINDOW_RESET_MS = 2 * 60 * 1000L
+        private const val AUTO_WAKE_COOLDOWN_MS = 15_000L
 
         const val ACTION_START = "com.yansheng.watchaistudio.service.START"
         const val ACTION_STOP = "com.yansheng.watchaistudio.service.STOP"
@@ -378,7 +398,11 @@ class AiStudioForegroundService : Service() {
             val intent = Intent(context, AiStudioForegroundService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            runCatching {
+                context.startService(intent)
+            }.onFailure {
+                runCatching { context.stopService(Intent(context, AiStudioForegroundService::class.java)) }
+            }
         }
 
         fun restartService(context: Context) {

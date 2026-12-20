@@ -313,14 +313,14 @@ class AccountImportServer(
               <label for="pin">配对 PIN 码（4 位数字）</label>
               <input id="pin" class="pin" type="password" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="off" />
 
-              <label for="fileName">保存文件名（可选，仅支持字母/数字/._-，自动补全 .json）</label>
-              <input id="fileName" type="text" maxlength="120" placeholder="例如：my-account.json" autocomplete="off" />
+              <label for="fileName">保存文件名（可选，支持中英文/数字，自动补全 .json）</label>
+              <input id="fileName" type="text" maxlength="120" placeholder="例如：备用 或 account1" autocomplete="off" />
 
-              <label for="fileInput">选择本地账户 .json 文件</label>
-              <input id="fileInput" type="file" accept=".json,application/json" />
+              <label for="fileInput">选择本地 Cookie 文件（.json / .txt）</label>
+              <input id="fileInput" type="file" accept=".json,.txt,application/json,text/plain" />
 
-              <label for="jsonText">或直接粘贴账户 JSON 对象内容</label>
-              <textarea id="jsonText" rows="7" placeholder='{"cookies":[...]}'></textarea>
+              <label for="jsonText">或直接粘贴（支持 Cookie 数组 / StorageState / Netscape / Cookie 头）</label>
+              <textarea id="jsonText" rows="7" placeholder='[{"domain":".google.com","name":"SAPISID",...}] 或 {"cookies":[...]}'></textarea>
 
               <button id="submitBtn" type="button">验证 PIN 并上传账户</button>
             </div>
@@ -359,21 +359,11 @@ class AccountImportServer(
               }
 
               if (!content || !content.trim()) {
-                return showMsg(false, '请选择 .json 文件或粘贴账户 JSON 内容');
-              }
-
-              let parsed;
-              try {
-                parsed = JSON.parse(content);
-              } catch (e) {
-                return showMsg(false, 'JSON 格式无效: ' + e.message);
-              }
-              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                return showMsg(false, '账户文件内容必须是 JSON 对象（{ ... }）');
+                return showMsg(false, '请选择文件或粘贴 Cookie 内容');
               }
 
               btn.disabled = true;
-              btn.textContent = '正在校验并导入...';
+              btn.textContent = '正在解析并导入...';
               try {
                 const res = await fetch('/api/import-account', {
                   method: 'POST',

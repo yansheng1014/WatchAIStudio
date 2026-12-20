@@ -16,6 +16,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +34,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Stop
@@ -78,6 +80,7 @@ private enum class CoreVisualState {
 @Composable
 fun HomeScreen(
     viewModel: WatchAiStudioViewModel,
+    onOpenModels: () -> Unit,
     onOpenAccounts: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenLogs: () -> Unit,
@@ -121,7 +124,7 @@ fun HomeScreen(
         label = "memColor"
     )
 
-    val listenAddress = runtime.listenAddr.ifBlank { "127.0.0.1:${settings.listenPort}" }
+    val listenAddress = "http://127.0.0.1:${settings.listenPort}"
 
     ScreenScaffold(
         scrollState = listState,
@@ -224,27 +227,25 @@ fun HomeScreen(
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = listenAddress,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .basicMarquee(iterations = Int.MAX_VALUE),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                maxLines = 1
                             )
-                            val badgeText = when {
-                                isProbing -> "探活中"
-                                runtime.isRunning && runtime.healthy -> "健康"
-                                runtime.isRunning -> "点按探活"
-                                else -> "本机"
-                            }
-                            val badgeColor = when {
-                                isProbing -> MaterialTheme.colorScheme.primary
-                                runtime.isRunning && runtime.healthy -> MaterialTheme.colorScheme.secondary
-                                runtime.isRunning -> MaterialTheme.colorScheme.tertiary
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            val (badgeText, badgeColor) = when {
+                                isProbing -> "探活中" to MaterialTheme.colorScheme.primary
+                                runtime.isRunning && runtime.healthy -> "就绪" to MaterialTheme.colorScheme.secondary
+                                accounts.isEmpty() -> "待导入" to MaterialTheme.colorScheme.tertiary
+                                runtime.isRunning || runtime.isStarting || runtime.generationState == "STARTING" ->
+                                    "拉取中" to MaterialTheme.colorScheme.tertiary
+                                else -> "本机" to MaterialTheme.colorScheme.onSurfaceVariant
                             }
                             Text(
                                 text = badgeText,
@@ -300,7 +301,26 @@ fun HomeScreen(
                 }
             }
 
-            // 4 个饱满原生 Wear M3 胶囊入口
+            // 原生 Wear M3 胶囊入口
+            item {
+                FilledTonalButton(
+                    onClick = onOpenModels,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec),
+                    transformation = SurfaceTransformation(transformationSpec),
+                    icon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+                    label = { Text("模型列表") },
+                    secondaryLabel = {
+                        Text(
+                            text = if (runtime.modelCount > 0) "已拉取 ${runtime.modelCount} 个" else "查看可用模型",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                )
+            }
+
             item {
                 FilledTonalButton(
                     onClick = onOpenAccounts,

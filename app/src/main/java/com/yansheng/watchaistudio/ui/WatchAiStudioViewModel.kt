@@ -129,7 +129,7 @@ class WatchAiStudioViewModel(application: Application) : AndroidViewModel(applic
     }
 
     /**
-     * 手动执行一次本机 `/health` 与 `/v1/models` 探活。
+     * 手动执行一次本机 `/api/status` 与 `/v1/models` 探活。
      */
     fun probeHealthNow() {
         if (_isProbing.value) return
@@ -143,14 +143,16 @@ class WatchAiStudioViewModel(application: Application) : AndroidViewModel(applic
                     pid = snap.pid,
                     rssMb = snap.rssMb,
                     healthy = result.healthy,
-                    modelCount = result.modelCount,
+                    generationState = result.generationState,
+                    models = result.models,
                     accountCount = settingsRepo.getAccountCount(),
-                    uptimeSec = snap.uptimeSec
+                    uptimeSec = snap.uptimeSec,
+                    errorMessage = result.errorMessage
                 )
                 _toastMessage.value = if (result.healthy) {
-                    "健康检查通过 · ${result.modelCount} 个模型"
+                    "已就绪 · ${result.modelCount} 个模型"
                 } else {
-                    "服务未就绪${result.errorMessage?.let { ": $it" }.orEmpty()}"
+                    result.errorMessage ?: "服务未就绪"
                 }
             } finally {
                 _isProbing.value = false
@@ -168,8 +170,6 @@ class WatchAiStudioViewModel(application: Application) : AndroidViewModel(applic
 
     /**
      * 更新监听端口（仅允许 1024..65535，绑定地址固定为 127.0.0.1）。
-     *
-     * @return 校验成功返回 true，失败会设置 [toastMessage] 并返回 false。
      */
     fun setListenPort(port: Int): Boolean {
         val valid = settingsRepo.validateListenPort(port)
@@ -178,25 +178,29 @@ class WatchAiStudioViewModel(application: Application) : AndroidViewModel(applic
             return false
         }
         updateSettingsInternal { it.copy(listenPort = port) }
-        if (!runtime.value.isRunning && !runtime.value.isStarting) {
+        if (runtime.value.isRunning) {
+            restartService()
+            _toastMessage.value = "端口已改为 $port，正在重启"
+        } else {
             WatchAiStudioStateHolder.setListenAddr("127.0.0.1:$port")
+            _toastMessage.value = "端口已更新为 $port"
         }
-        _toastMessage.value = if (runtime.value.isRunning) "端口已保存，重启服务后生效" else "端口已更新为 $port"
         return true
     }
 
     /**
-     * 开关上游代理（默认对接 WatchMeta 127.0.0.1:7890）。
+     * 开关上游代理。
      */
     fun setProxyEnabled(enabled: Boolean) {
         updateSettingsInternal { it.copy(proxyEnabled = enabled) }
-        _toastMessage.value = if (runtime.value.isRunning) "代理开关已保存，重启后生效" else null
+        if (runtime.value.isRunning) {
+            restartService()
+            _toastMessage.value = if (enabled) "已开启代理，正在重启" else "已切为直连，正在重启"
+        }
     }
 
     /**
      * 更新上游代理地址（仅允许 http://、https:// 或 socks5://）。
-     *
-     * @return 校验成功返回 true，失败会设置 [toastMessage] 并返回 false。
      */
     fun setProxyUrl(url: String): Boolean {
         val valid = settingsRepo.validateProxyUrl(url)
@@ -205,7 +209,12 @@ class WatchAiStudioViewModel(application: Application) : AndroidViewModel(applic
             return false
         }
         updateSettingsInternal { it.copy(proxyUrl = valid.getOrThrow()) }
-        _toastMessage.value = if (runtime.value.isRunning) "代理地址已保存，重启后生效" else "代理地址已更新"
+        if (runtime.value.isRunning) {
+            restartService()
+            _toastMessage.value = "代理已更新，正在重启"
+        } else {
+            _toastMessage.value = "代理已更新"
+        }
         return true
     }
 
@@ -214,7 +223,29 @@ class WatchAiStudioViewModel(application: Application) : AndroidViewModel(applic
      */
     fun setApiKey(apiKey: String) {
         updateSettingsInternal { it.copy(apiKey = apiKey.trim()) }
-        _toastMessage.value = if (runtime.value.isRunning) "密钥已保存，重启服务后生效" else "密钥已保存"
+        if (runtime.value.isRunning) {
+            restartService()
+            _toastMessage.value = if (apiKey.isBlank()) "已关闭密钥鉴权，正在重启" else "密钥已更新，正在重启"
+        } else {
+            _toastMessage.value = if (apiKey.isBlank()) "已清除密钥" else "密钥已保存"
+        }
+    }
+
+    /**
+     * 生成高强度随机本地 API Key（sk-watch-...）。
+     */
+    fun generateRandomApiKey() {
+        val bytes = ByteArray(12)
+        java.security.SecureRandom().nextBytes(bytes)
+        val hex = bytes.joinToString("") { "%02x".format(it) }
+        setApiKey("sk-watch-$hex")
+    }
+
+    /**
+     * 清除本地 API Key（关闭鉴权）。
+     */
+    fun clearApiKey() {
+        setApiKey("")
     }
 
     /**
@@ -222,10 +253,11 @@ class WatchAiStudioViewModel(application: Application) : AndroidViewModel(applic
      */
     fun setMemoryProfile(profile: MemoryProfile) {
         updateSettingsInternal { it.copy(memoryProfile = profile) }
-        _toastMessage.value = if (runtime.value.isRunning) {
-            "已切换为${profile.displayName}档，重启后生效"
+        if (runtime.value.isRunning) {
+            restartService()
+            _toastMessage.value = "已切为${profile.displayName}档，正在重启"
         } else {
-            "已切换为${profile.displayName}档"
+            _toastMessage.value = "已切为${profile.displayName}档"
         }
     }
 
@@ -237,7 +269,7 @@ class WatchAiStudioViewModel(application: Application) : AndroidViewModel(applic
     }
 
     /**
-     * 直接校验并导入一个账户 JSON（用于本地粘贴或测试场景）。
+     * 直接校验并导入一个账户 JSON。
      */
     fun importAccountJson(fileName: String?, jsonContent: String) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -245,7 +277,12 @@ class WatchAiStudioViewModel(application: Application) : AndroidViewModel(applic
             if (res.isSuccess) {
                 val item = res.getOrThrow()
                 refreshLocalState()
-                _toastMessage.value = "已导入账户: ${item.fileName}"
+                if (runtime.value.isRunning) {
+                    restartService()
+                    _toastMessage.value = "已导入 ${item.fileName}，正在重载"
+                } else {
+                    _toastMessage.value = "已导入 ${item.fileName}"
+                }
             } else {
                 _toastMessage.value = res.exceptionOrNull()?.message ?: "账户导入失败"
             }
@@ -259,7 +296,12 @@ class WatchAiStudioViewModel(application: Application) : AndroidViewModel(applic
         viewModelScope.launch(Dispatchers.IO) {
             val ok = settingsRepo.deleteAccount(idOrFileName)
             refreshLocalState()
-            _toastMessage.value = if (ok) "已删除账户" else "未找到对应账户文件"
+            if (ok && runtime.value.isRunning) {
+                restartService()
+                _toastMessage.value = "已删除账户，正在重载"
+            } else {
+                _toastMessage.value = if (ok) "已删除账户" else "未找到对应账户文件"
+            }
         }
     }
 
@@ -280,7 +322,12 @@ class WatchAiStudioViewModel(application: Application) : AndroidViewModel(applic
             onImported = { item ->
                 viewModelScope.launch {
                     refreshLocalState()
-                    _toastMessage.value = "已导入账户: ${item.fileName}"
+                    if (runtime.value.isRunning) {
+                        restartService()
+                        _toastMessage.value = "已导入 ${item.fileName}，正在重载"
+                    } else {
+                        _toastMessage.value = "已导入 ${item.fileName}"
+                    }
                 }
             },
             onFailureAttempt = { attempts ->

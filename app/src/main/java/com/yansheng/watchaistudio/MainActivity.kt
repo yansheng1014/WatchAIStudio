@@ -23,6 +23,7 @@ import com.yansheng.watchaistudio.ui.screens.HomeScreen
 import com.yansheng.watchaistudio.ui.screens.LanImportScreen
 import com.yansheng.watchaistudio.ui.screens.LegalDocScreen
 import com.yansheng.watchaistudio.ui.screens.LogsScreen
+import com.yansheng.watchaistudio.ui.screens.ModelsScreen
 import com.yansheng.watchaistudio.ui.screens.SettingsScreen
 import com.yansheng.watchaistudio.ui.theme.WatchAiStudioTheme
 
@@ -67,11 +68,15 @@ class MainActivity : ComponentActivity() {
                             composable(ROUTE_HOME) {
                                 HomeScreen(
                                     viewModel = viewModel,
+                                    onOpenModels = { navController.navigate(ROUTE_MODELS) },
                                     onOpenAccounts = { navController.navigate(ROUTE_ACCOUNTS) },
                                     onOpenSettings = { navController.navigate(ROUTE_SETTINGS) },
                                     onOpenLogs = { navController.navigate(ROUTE_LOGS) },
                                     onOpenAbout = { navController.navigate(ROUTE_ABOUT) }
                                 )
+                            }
+                            composable(ROUTE_MODELS) {
+                                ModelsScreen(viewModel = viewModel)
                             }
                             composable(ROUTE_ACCOUNTS) {
                                 AccountsScreen(
@@ -123,6 +128,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val ROUTE_HOME = "home"
+        private const val ROUTE_MODELS = "models"
         private const val ROUTE_ACCOUNTS = "accounts"
         private const val ROUTE_LAN_IMPORT = "lan_import"
         private const val ROUTE_SETTINGS = "settings"

@@ -99,7 +99,9 @@ data class ServiceRuntimeState(
     val rssMb: Int = 0,
     val peakRssMb: Int = 0,
     val healthy: Boolean = false,
+    val generationState: String = "STOPPED",
     val modelCount: Int = 0,
+    val models: List<String> = emptyList(),
     val accountCount: Int = 0,
     val listenAddr: String = "",
     val errorMessage: String? = null,
@@ -111,7 +113,9 @@ data class ServiceRuntimeState(
  */
 data class ApiProbeResult(
     val healthy: Boolean,
-    val modelCount: Int,
+    val generationState: String = "STOPPED",
+    val modelCount: Int = 0,
+    val models: List<String> = emptyList(),
     val errorMessage: String? = null
 )
 
