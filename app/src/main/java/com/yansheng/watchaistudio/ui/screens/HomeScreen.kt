@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Info
@@ -59,7 +60,6 @@ import androidx.wear.compose.material3.CardDefaults
 import androidx.wear.compose.material3.CircularProgressIndicator
 import androidx.wear.compose.material3.FilledTonalButton
 import androidx.wear.compose.material3.Icon
-import androidx.wear.compose.material3.LinearProgressIndicator
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.ProgressIndicatorDefaults
 import androidx.wear.compose.material3.ScreenScaffold
@@ -271,15 +271,21 @@ fun HomeScreen(
                                     color = if (runtime.isRunning) animatedMemColor else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            LinearProgressIndicator(
-                                progress = { animatedMemRatio },
-                                modifier = Modifier.fillMaxWidth(),
-                                strokeWidth = 5.dp,
-                                colors = ProgressIndicatorDefaults.colors(
-                                    indicatorColor = animatedMemColor,
-                                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(animatedMemRatio.coerceIn(0f, 1f))
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(animatedMemColor)
                                 )
-                            )
+                            }
                         }
 
                         Row(
@@ -446,7 +452,6 @@ private fun PowerControlOrb(
         if (state == CoreVisualState.STARTING) {
             CircularProgressIndicator(
                 modifier = Modifier.size(84.dp),
-                strokeWidth = 3.dp,
                 colors = ProgressIndicatorDefaults.colors(
                     indicatorColor = MaterialTheme.colorScheme.primary,
                     trackColor = Color.Transparent

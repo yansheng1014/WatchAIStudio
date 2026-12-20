@@ -37,9 +37,9 @@ private data class ProxyPreset(
 )
 
 private val PROXY_PRESETS = listOf(
-    ProxyPreset(title = "WatchMeta", url = "http://127.0.0.1:7890"),
-    ProxyPreset(title = "Clash HTTP", url = "http://127.0.0.1:7891"),
-    ProxyPreset(title = "SOCKS5", url = "socks5://127.0.0.1:7890")
+    ProxyPreset(title = "HTTP 7890", url = "http://127.0.0.1:7890"),
+    ProxyPreset(title = "HTTP 7891", url = "http://127.0.0.1:7891"),
+    ProxyPreset(title = "SOCKS5 7890", url = "socks5://127.0.0.1:7890")
 )
 
 private val PORT_PRESETS = listOf(2048, 2049, 8048)
