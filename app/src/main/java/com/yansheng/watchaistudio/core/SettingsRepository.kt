@@ -97,9 +97,10 @@ class SettingsRepository(context: Context) {
                 if (canonicalDir.parentFile != canonicalRoot) return@mapNotNull null
                 val stateFile = File(canonicalDir, STORAGE_STATE_FILE)
                 if (!stateFile.isFile) return@mapNotNull null
+                val displayNote = readAccountNote(File(canonicalDir, ACCOUNT_CONFIG_FILE))
                 AccountItem(
                     id = dir.name,
-                    fileName = "${dir.name}.json",
+                    fileName = if (displayNote.isNotBlank()) displayNote else dir.name,
                     sizeBytes = stateFile.length(),
                     updatedAtMs = stateFile.lastModified()
                 )
@@ -112,14 +113,15 @@ class SettingsRepository(context: Context) {
     fun getAccountCount(): Int = listAccounts().size
 
     /**
-     * 校验、自动归一化并原子保存账户至 auth/<账户ID>/storage-state.json（目录 0700，文件 0600）。
+     * 校验、自动归一化并原子保存账户至 auth/<邮箱ID>/storage-state.json（目录 0700，文件 0600）。
      * 兼容 4 种导入格式：StorageState 对象、Cookie 数组、Netscape cookies.txt、原始 Cookie 头。
      */
     @Synchronized
     fun importAccount(rawFileName: String?, rawContent: String): Result<AccountItem> {
         return runCatching {
             ensureAuthDir()
-            val accountId = normalizeOrValidateAccountId(rawFileName)
+            val displayNote = rawFileName?.trim()?.let { stripKnownExtension(it).trim() }.orEmpty()
+            val accountId = normalizeToValidEmailId(displayNote)
             val rawBytes = rawContent.toByteArray(Charsets.UTF_8)
             require(rawContent.isNotBlank()) { "账户内容不能为空" }
             require(rawBytes.size <= MAX_ACCOUNT_FILE_BYTES) {
@@ -163,13 +165,13 @@ class SettingsRepository(context: Context) {
             val accountCfgFile = File(accountDir, ACCOUNT_CONFIG_FILE)
             writeValidAccountConfig(
                 cfgFile = accountCfgFile,
-                accountId = accountId,
-                displayNote = rawFileName?.trim()?.let { stripKnownExtension(it) }.orEmpty()
+                emailId = accountId,
+                displayNote = displayNote
             )
 
             AccountItem(
                 id = accountId,
-                fileName = "$accountId.json",
+                fileName = if (displayNote.isNotBlank()) displayNote else accountId,
                 sizeBytes = target.length(),
                 updatedAtMs = target.lastModified()
             )
@@ -401,7 +403,7 @@ class SettingsRepository(context: Context) {
     }
 
     /**
-     * 自动将旧版平铺的 auth/<id>.json 迁移到原生目录结构 auth/<id>/storage-state.json，
+     * 自动将旧版平铺的 auth/<id>.json 或非邮箱目录名 auth/<中文>/ 迁移为合规邮箱目录名，
      * 并自动修复缺少 label（邮箱）字段的 account.json。
      */
     private fun migrateLegacyFlatAccounts() {
@@ -409,9 +411,9 @@ class SettingsRepository(context: Context) {
             val entries = authDir.listFiles() ?: return
             for (entry in entries) {
                 if (entry.isFile && entry.name.endsWith(".json", ignoreCase = true)) {
-                    val id = stripKnownExtension(entry.name)
-                    if (!isSafeAccountId(id)) continue
-                    val dir = resolveSafeAccountDir(id)
+                    val rawName = stripKnownExtension(entry.name)
+                    val emailId = normalizeToValidEmailId(rawName)
+                    val dir = resolveSafeAccountDir(emailId)
                     if (!dir.exists()) dir.mkdirs()
                     enforceDirectoryPermissions(dir)
                     val dest = File(dir, STORAGE_STATE_FILE)
@@ -420,19 +422,29 @@ class SettingsRepository(context: Context) {
                         enforceFilePermissions(dest)
                     }
                     val cfg = File(dir, ACCOUNT_CONFIG_FILE)
-                    writeValidAccountConfig(cfg, accountId = id, displayNote = id)
+                    writeValidAccountConfig(cfg, emailId = emailId, displayNote = rawName)
                     entry.delete()
                 } else if (entry.isDirectory && isSafeAccountId(entry.name)) {
                     val stateFile = File(entry, STORAGE_STATE_FILE)
                     if (!stateFile.isFile) continue
-                    val cfg = File(entry, ACCOUNT_CONFIG_FILE)
+                    var targetDir = entry
+                    var targetId = entry.name
+                    if (!isLikelyEmail(entry.name)) {
+                        val migratedId = normalizeToValidEmailId(entry.name)
+                        val migratedDir = resolveSafeAccountDir(migratedId)
+                        if (!migratedDir.exists() && entry.renameTo(migratedDir)) {
+                            targetDir = migratedDir
+                            targetId = migratedId
+                        }
+                    }
+                    val cfg = File(targetDir, ACCOUNT_CONFIG_FILE)
                     val needsRepair = !cfg.exists() || !runCatching {
                         val obj = json.parseToJsonElement(cfg.readText(Charsets.UTF_8)) as? JsonObject
                         val lbl = (obj?.get("label") as? JsonPrimitive)?.contentOrNull.orEmpty()
-                        lbl.contains('@')
+                        isLikelyEmail(lbl)
                     }.getOrDefault(false)
                     if (needsRepair) {
-                        writeValidAccountConfig(cfg, accountId = entry.name, displayNote = entry.name)
+                        writeValidAccountConfig(cfg, emailId = targetId, displayNote = entry.name)
                     }
                 }
             }
@@ -441,26 +453,21 @@ class SettingsRepository(context: Context) {
         }
     }
 
+    private fun readAccountNote(cfgFile: File): String {
+        if (!cfgFile.isFile) return ""
+        return runCatching {
+            val obj = json.parseToJsonElement(cfgFile.readText(Charsets.UTF_8)) as? JsonObject
+            (obj?.get("note") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        }.getOrDefault("")
+    }
+
     /**
-     * 写出严格符合 AIStudio2API AccountConfig 结构的 account.json：
-     * - label 必须是合法邮箱格式（若用户未填邮箱，则自动生成稳定占位邮箱并把原名称存入 note）
-     * - DisallowUnknownFields 严格校验，因此仅写入内核声明的合法字段。
+     * 写出严格符合 AIStudio2API AccountConfig 结构的 account.json。
      */
-    private fun writeValidAccountConfig(cfgFile: File, accountId: String, displayNote: String) {
-        val emailLabel = if (isLikelyEmail(accountId)) {
-            accountId.lowercase()
-        } else {
-            val slug = accountId.lowercase().replace(Regex("[^a-z0-9._-]"), "")
-            val localPart = if (slug.length >= 2) {
-                slug.take(24)
-            } else {
-                "watch${Integer.toHexString(accountId.hashCode())}"
-            }
-            "$localPart@gmail.com"
-        }
+    private fun writeValidAccountConfig(cfgFile: File, emailId: String, displayNote: String) {
         val cfgObj = buildJsonObject {
-            put("label", emailLabel)
-            if (displayNote.isNotBlank() && displayNote != emailLabel) {
+            put("label", emailId)
+            if (displayNote.isNotBlank() && !displayNote.equals(emailId, ignoreCase = true)) {
                 put("note", displayNote)
             }
             put("enabled", true)
@@ -470,6 +477,20 @@ class SettingsRepository(context: Context) {
         }
         cfgFile.writeText(cfgObj.toString() + "\n", Charsets.UTF_8)
         enforceFilePermissions(cfgFile)
+    }
+
+    private fun normalizeToValidEmailId(rawInput: String): String {
+        val trimmed = rawInput.trim()
+        if (isLikelyEmail(trimmed) && isSafeAccountId(trimmed.lowercase())) {
+            return trimmed.lowercase()
+        }
+        val slug = trimmed.lowercase().replace(Regex("[^a-z0-9._-]"), "")
+        val localPart = when {
+            slug.length >= 2 -> slug.take(24).trim('.')
+            trimmed.isNotEmpty() -> "watch${Integer.toHexString(trimmed.hashCode())}"
+            else -> "watch${System.currentTimeMillis() % 100000}"
+        }.ifEmpty { "watchuser" }
+        return "$localPart@gmail.com"
     }
 
     private fun isLikelyEmail(candidate: String): Boolean {
@@ -534,18 +555,6 @@ class SettingsRepository(context: Context) {
             name.endsWith(".txt", ignoreCase = true) -> name.dropLast(4)
             else -> name
         }
-    }
-
-    private fun normalizeOrValidateAccountId(rawFileName: String?): String {
-        val trimmed = rawFileName?.trim().orEmpty()
-        if (trimmed.isEmpty()) {
-            return "account-${System.currentTimeMillis()}"
-        }
-        val id = stripKnownExtension(trimmed).trim()
-        require(isSafeAccountId(id)) {
-            "账户名称仅允许中英文、数字、._-，禁止 .. 或路径分隔符"
-        }
-        return id
     }
 
     private fun isSafeAccountId(id: String): Boolean {

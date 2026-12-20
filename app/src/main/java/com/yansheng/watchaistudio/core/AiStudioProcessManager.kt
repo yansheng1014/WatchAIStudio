@@ -159,7 +159,12 @@ class AiStudioProcessManager(private val context: Context) {
             env["CLEANUP_IDLE_SECONDS"] = "180"
             env["CLEANUP_ACTION_GAP_SECONDS"] = "120"
 
-            // Go 运行时控顶与 Android CA 证书路径
+            // Go 运行时控顶、Android CA 证书路径与 osusergo 用户目录环境变量
+            env["HOME"] = context.filesDir.absolutePath
+            env["USER"] = "watchaistudio"
+            env["XDG_CACHE_HOME"] = context.cacheDir.absolutePath
+            env["XDG_CONFIG_HOME"] = context.filesDir.absolutePath
+            env["TMPDIR"] = context.cacheDir.absolutePath
             env["GOMEMLIMIT"] = "${profile.goMemLimitMb}MiB"
             env["GOGC"] = "30"
             env["GOMAXPROCS"] = "2"
