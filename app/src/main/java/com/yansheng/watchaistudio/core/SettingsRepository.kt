@@ -159,12 +159,13 @@ class SettingsRepository(context: Context) {
                 }
             }
 
-            // 同步确保 account.json 存在且处于启用状态
+            // 同步写出符合 AIStudio2API AccountConfig.Validate() 规范的 account.json
             val accountCfgFile = File(accountDir, ACCOUNT_CONFIG_FILE)
-            if (!accountCfgFile.exists()) {
-                accountCfgFile.writeText("{\"enabled\":true}\n", Charsets.UTF_8)
-                enforceFilePermissions(accountCfgFile)
-            }
+            writeValidAccountConfig(
+                cfgFile = accountCfgFile,
+                accountId = accountId,
+                displayNote = rawFileName?.trim()?.let { stripKnownExtension(it) }.orEmpty()
+            )
 
             AccountItem(
                 id = accountId,
@@ -400,33 +401,83 @@ class SettingsRepository(context: Context) {
     }
 
     /**
-     * 自动将旧版平铺的 auth/<id>.json 迁移到原生目录结构 auth/<id>/storage-state.json。
+     * 自动将旧版平铺的 auth/<id>.json 迁移到原生目录结构 auth/<id>/storage-state.json，
+     * 并自动修复缺少 label（邮箱）字段的 account.json。
      */
     private fun migrateLegacyFlatAccounts() {
         runCatching {
-            val files = authDir.listFiles() ?: return
-            for (file in files) {
-                if (!file.isFile || !file.name.endsWith(".json", ignoreCase = true)) continue
-                val id = stripKnownExtension(file.name)
-                if (!isSafeAccountId(id)) continue
-                val dir = resolveSafeAccountDir(id)
-                if (!dir.exists()) dir.mkdirs()
-                enforceDirectoryPermissions(dir)
-                val dest = File(dir, STORAGE_STATE_FILE)
-                if (!dest.exists()) {
-                    file.copyTo(dest, overwrite = false)
-                    enforceFilePermissions(dest)
+            val entries = authDir.listFiles() ?: return
+            for (entry in entries) {
+                if (entry.isFile && entry.name.endsWith(".json", ignoreCase = true)) {
+                    val id = stripKnownExtension(entry.name)
+                    if (!isSafeAccountId(id)) continue
+                    val dir = resolveSafeAccountDir(id)
+                    if (!dir.exists()) dir.mkdirs()
+                    enforceDirectoryPermissions(dir)
+                    val dest = File(dir, STORAGE_STATE_FILE)
+                    if (!dest.exists()) {
+                        entry.copyTo(dest, overwrite = false)
+                        enforceFilePermissions(dest)
+                    }
+                    val cfg = File(dir, ACCOUNT_CONFIG_FILE)
+                    writeValidAccountConfig(cfg, accountId = id, displayNote = id)
+                    entry.delete()
+                } else if (entry.isDirectory && isSafeAccountId(entry.name)) {
+                    val stateFile = File(entry, STORAGE_STATE_FILE)
+                    if (!stateFile.isFile) continue
+                    val cfg = File(entry, ACCOUNT_CONFIG_FILE)
+                    val needsRepair = !cfg.exists() || !runCatching {
+                        val obj = json.parseToJsonElement(cfg.readText(Charsets.UTF_8)) as? JsonObject
+                        val lbl = (obj?.get("label") as? JsonPrimitive)?.contentOrNull.orEmpty()
+                        lbl.contains('@')
+                    }.getOrDefault(false)
+                    if (needsRepair) {
+                        writeValidAccountConfig(cfg, accountId = entry.name, displayNote = entry.name)
+                    }
                 }
-                val cfg = File(dir, ACCOUNT_CONFIG_FILE)
-                if (!cfg.exists()) {
-                    cfg.writeText("{\"enabled\":true}\n", Charsets.UTF_8)
-                    enforceFilePermissions(cfg)
-                }
-                file.delete()
             }
         }.onFailure {
             Log.w(TAG, "Legacy account migration failed", it)
         }
+    }
+
+    /**
+     * 写出严格符合 AIStudio2API AccountConfig 结构的 account.json：
+     * - label 必须是合法邮箱格式（若用户未填邮箱，则自动生成稳定占位邮箱并把原名称存入 note）
+     * - DisallowUnknownFields 严格校验，因此仅写入内核声明的合法字段。
+     */
+    private fun writeValidAccountConfig(cfgFile: File, accountId: String, displayNote: String) {
+        val emailLabel = if (isLikelyEmail(accountId)) {
+            accountId.lowercase()
+        } else {
+            val slug = accountId.lowercase().replace(Regex("[^a-z0-9._-]"), "")
+            val localPart = if (slug.length >= 2) {
+                slug.take(24)
+            } else {
+                "watch${Integer.toHexString(accountId.hashCode())}"
+            }
+            "$localPart@gmail.com"
+        }
+        val cfgObj = buildJsonObject {
+            put("label", emailLabel)
+            if (displayNote.isNotBlank() && displayNote != emailLabel) {
+                put("note", displayNote)
+            }
+            put("enabled", true)
+            put("proxy", "")
+            put("locale", "en-US")
+            put("timezone", "Asia/Shanghai")
+        }
+        cfgFile.writeText(cfgObj.toString() + "\n", Charsets.UTF_8)
+        enforceFilePermissions(cfgFile)
+    }
+
+    private fun isLikelyEmail(candidate: String): Boolean {
+        val parts = candidate.split('@')
+        return parts.size == 2 &&
+            parts[0].isNotBlank() &&
+            parts[1].contains('.') &&
+            !candidate.any { it.isWhitespace() }
     }
 
     /**
@@ -562,6 +613,6 @@ class SettingsRepository(context: Context) {
         private const val MODE_FILE_0600 = 0b110_000_000
         const val STORAGE_STATE_FILE = "storage-state.json"
         const val ACCOUNT_CONFIG_FILE = "account.json"
-        private val SAFE_ACCOUNT_ID_REGEX = Regex("^[\\p{L}\\p{N}._-]+$")
+        private val SAFE_ACCOUNT_ID_REGEX = Regex("^[\\p{L}\\p{N}._@-]+$")
     }
 }

@@ -126,12 +126,13 @@ object AiStudioApiClient {
         }
         val status = statusRes.getOrThrow()
         if (!status.running && status.state == "STOPPED") {
+            val accErr = fetchFirstAccountError(port, timeoutMs)
             return ApiProbeResult(
                 healthy = false,
                 generationState = "STOPPED",
                 modelCount = 0,
                 models = emptyList(),
-                errorMessage = "生成服务未激活"
+                errorMessage = accErr ?: "生成服务未激活"
             )
         }
 
@@ -150,6 +151,19 @@ object AiStudioApiClient {
             models = models,
             errorMessage = err
         )
+    }
+
+    private fun fetchFirstAccountError(port: Int, timeoutMs: Int): String? {
+        return runCatching {
+            val (code, body) = requestLoopback("GET", port, "/api/accounts", "", timeoutMs)
+            if (code !in 200..299) return@runCatching null
+            val arr = json.parseToJsonElement(body).jsonObject["accounts"]?.jsonArray ?: return@runCatching null
+            arr.firstNotNullOfOrNull { item ->
+                val obj = item.jsonObject
+                val msg = obj["message"]?.jsonPrimitive?.contentOrNull?.trim()
+                if (!msg.isNullOrEmpty()) msg else null
+            }
+        }.getOrNull()
     }
 
     private fun requestLoopback(
