@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WatchAIStudio</string>
+    <string name="tile_label">WatchAIStudio</string>
+    <string name="notif_channel_name">AIStudio 运行状态</string>
+    <string name="notif_channel_desc">常驻显示本地 AIStudio2API 服务运行状态、健康探测与内存占用</string>
+</resources>

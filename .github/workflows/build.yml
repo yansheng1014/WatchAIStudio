@@ -1,0 +1,222 @@
+name: Build WatchAIStudio (Wear OS)
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - 'docs/**'
+  workflow_dispatch:
+    inputs:
+      core_binary_url:
+        description: "可选：直接下载预编译的 linux-arm64 aistudio2api 二进制 URL（留空则从源码编译）"
+        required: false
+        default: ""
+      aistudio_ref:
+        description: "可选：yansheng1014/AIStudio2API 分支或 Tag（默认 main）"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  build-aistudio-core:
+    name: Build/Fetch AIStudio2API linux-arm64 Static Core
+    runs-on: ubuntu-24.04
+    outputs:
+      core_ref: ${{ steps.meta.outputs.core_ref }}
+    steps:
+      - name: Prepare metadata
+        id: meta
+        env:
+          CORE_BINARY_URL: ${{ github.event.inputs.core_binary_url }}
+          AISTUDIO_REF: ${{ github.event.inputs.aistudio_ref }}
+        run: |
+          if [ -n "$CORE_BINARY_URL" ]; then
+            echo "core_ref=prebuilt-url" >> "$GITHUB_OUTPUT"
+          else
+            REF="$AISTUDIO_REF"
+            [ -z "$REF" ] && REF="main"
+            echo "core_ref=$REF" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download prebuilt core binary (when URL provided)
+        if: ${{ github.event.inputs.core_binary_url != '' }}
+        env:
+          CORE_BINARY_URL: ${{ github.event.inputs.core_binary_url }}
+        run: |
+          case "$CORE_BINARY_URL" in
+            https://*) ;;
+            *) echo "core_binary_url must start with https://" >&2; exit 1 ;;
+          esac
+          mkdir -p dist
+          curl -fsSL --retry 3 -o dist/aistudio2api "$CORE_BINARY_URL"
+          file dist/aistudio2api | grep -q "ELF 64-bit LSB executable, ARM aarch64" || {
+            echo "Downloaded binary is not a valid aarch64 ELF executable" >&2
+            exit 1
+          }
+          chmod +x dist/aistudio2api
+          ls -lh dist/aistudio2api
+
+      - name: Checkout yansheng1014/AIStudio2API
+        if: ${{ github.event.inputs.core_binary_url == '' }}
+        uses: actions/checkout@v4
+        with:
+          repository: yansheng1014/AIStudio2API
+          ref: ${{ steps.meta.outputs.core_ref }}
+          path: aistudio-src
+
+      - name: Setup Node.js for frontend bundle
+        if: ${{ github.event.inputs.core_binary_url == '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build AIStudio2API frontend
+        if: ${{ github.event.inputs.core_binary_url == '' }}
+        run: |
+          npm ci --prefix aistudio-src/web
+          npm run build --prefix aistudio-src/web
+
+      - name: Setup Go from go.mod
+        if: ${{ github.event.inputs.core_binary_url == '' }}
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: aistudio-src/go.mod
+          cache: false
+
+      - name: Setup Zig 0.16.0
+        if: ${{ github.event.inputs.core_binary_url == '' }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Download SpiderMonkey & libwebp static libraries (linux-arm64)
+        if: ${{ github.event.inputs.core_binary_url == '' }}
+        env:
+          TARGET: linux-arm64
+          SPIDERMONKEY: v159.0-aistudio2api.7
+          LIBWEBP: v1.6.0-aistudio2api.1
+        run: |
+          set -euo pipefail
+          sm="$RUNNER_TEMP/spidermonkey/$TARGET"
+          wp="$RUNNER_TEMP/libwebp/$TARGET"
+          mkdir -p "$sm" "$wp"
+          curl -fsSL "https://github.com/Mag1cFall/firefox/releases/download/$SPIDERMONKEY/spidermonkey-$SPIDERMONKEY-$TARGET.tar.gz" | tar -xz -C "$sm" &
+          pid1=$!
+          curl -fsSL "https://github.com/Mag1cFall/libwebp/releases/download/$LIBWEBP/libwebp-$LIBWEBP-$TARGET.tar.gz" | tar -xz -C "$wp" &
+          pid2=$!
+          wait "$pid1" "$pid2"
+          echo "CGO_CPPFLAGS=-I$sm/include -I$wp/include" >> "$GITHUB_ENV"
+          echo "CGO_LDFLAGS=-L$sm/lib -L$wp/lib" >> "$GITHUB_ENV"
+
+      - name: Compile static linux-arm64 binary
+        if: ${{ github.event.inputs.core_binary_url == '' }}
+        working-directory: aistudio-src
+        env:
+          CGO_ENABLED: '1'
+          GOOS: linux
+          GOARCH: arm64
+          CC: zig cc -target aarch64-linux-musl
+          CXX: zig c++ -target aarch64-linux-musl
+        run: |
+          mkdir -p ../dist
+          go build -mod=readonly -trimpath -tags netgo,osusergo \
+            -ldflags="-s -w -linkmode external -extldflags '-static -Wl,--strip-all -Wl,--gc-sections'" \
+            -o ../dist/aistudio2api ./cmd/aistudio2api
+          ls -lh ../dist/aistudio2api
+
+      - name: Package jniLibs for arm64-v8a & armeabi-v7a
+        run: |
+          # 说明：三星 Galaxy Watch 7 国行版为 64 位内核 + 32 位用户态，
+          # 因此同时将静态 linux-arm64 二进制放入 armeabi-v7a 与 arm64-v8a
+          mkdir -p jniLibs/arm64-v8a jniLibs/armeabi-v7a
+          cp dist/aistudio2api jniLibs/arm64-v8a/libaistudio2api.so
+          cp dist/aistudio2api jniLibs/armeabi-v7a/libaistudio2api.so
+          chmod 755 jniLibs/arm64-v8a/libaistudio2api.so jniLibs/armeabi-v7a/libaistudio2api.so
+          ls -lh jniLibs/arm64-v8a/libaistudio2api.so jniLibs/armeabi-v7a/libaistudio2api.so
+
+      - name: Upload jniLibs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aistudio2api-jnilibs
+          path: jniLibs/
+          retention-days: 3
+
+  build-wear-apk:
+    name: Build Signed Wear OS APK
+    needs: build-aistudio-core
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download aistudio2api jniLibs
+        uses: actions/download-artifact@v4
+        with:
+          name: aistudio2api-jnilibs
+          path: app/src/main/jniLibs
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Restore release keystore (if configured)
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > /tmp/watchaistudio-release.p12
+            echo "WATCHAISTUDIO_KEYSTORE=/tmp/watchaistudio-release.p12" >> "$GITHUB_ENV"
+          else
+            echo "No SIGNING_KEYSTORE_BASE64 configured; falling back to debug keystore."
+          fi
+
+      - name: Build Release APKs
+        env:
+          WATCHAISTUDIO_STORE_PASS: ${{ secrets.SIGNING_STORE_PASS }}
+          WATCHAISTUDIO_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          WATCHAISTUDIO_KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
+        run: |
+          gradle assembleRelease \
+            -PversionCode=${{ github.run_number }} \
+            -PversionName=1.0.${{ github.run_number }} \
+            --no-daemon
+
+          mkdir -p release-out
+          for apk in app/build/outputs/apk/release/*-release.apk; do
+            BASE=$(basename "$apk")
+            if echo "$BASE" | grep -q "armeabi-v7a"; then
+              cp "$apk" "release-out/WatchAIStudio-v1.0.${{ github.run_number }}-armeabi-v7a-release.apk"
+            elif echo "$BASE" | grep -q "arm64-v8a"; then
+              cp "$apk" "release-out/WatchAIStudio-v1.0.${{ github.run_number }}-arm64-v8a-release.apk"
+            fi
+          done
+          ls -lh release-out/
+
+      - name: Verify APK signatures
+        run: |
+          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -n 1)
+          for apk in release-out/*.apk; do
+            echo "Verifying $apk"
+            "$APKSIGNER" verify --print-certs "$apk"
+          done
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WatchAIStudio-APK-v1.0.${{ github.run_number }}
+          path: release-out/*.apk
+          retention-days: 14
